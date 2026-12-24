@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -138,7 +139,7 @@ func (m *VirtualMachineResourceManager) Initialize(ctx context.Context, namespac
 		util.SystemName(vm.Namespace, vm.Name),
 		m.systemUUID,
 		m.systemSerial,
-		powerStateMap[isPoweredOn(vm)],
+		powerStateMap[vm.Status.Ready],
 	)
 
 	// Initialize manager
@@ -167,16 +168,155 @@ func (m *VirtualMachineResourceManager) GetComputerSystem(ctx context.Context) (
 		return nil, fmt.Errorf("computer system not initialized")
 	}
 
-	// Update the power state just-in-time until we actually implement a control loop for it
+	// Update power state and hardware summaries just-in-time until we actually
+	// implement a control loop for them.
 	vm, err := m.virtClient.KubevirtV1().VirtualMachines(m.namespace).
 		Get(ctx, m.name, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
 
-	m.computerSystem.SetPowerState(powerStateMap[isPoweredOn(vm)])
+	vmi, err := m.virtClient.KubevirtV1().VirtualMachineInstances(m.namespace).
+		Get(ctx, m.name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	if apierrors.IsNotFound(err) {
+		vmi = nil
+	}
 
-	return m.computerSystem, nil
+	powerState, err := m.getComputerSystemPowerState(vm, vmi)
+	if err != nil {
+		return nil, err
+	}
+	computerSystem := m.computerSystem.Clone()
+	computerSystem.SetPowerState(powerState)
+
+	var domain *kubevirtv1.DomainSpec
+	switch {
+	case vmi != nil && !vmi.IsFinal():
+		domain = vmi.Spec.Domain.DeepCopy()
+		if topology := vmi.Status.CurrentCPUTopology; topology != nil {
+			if domain.CPU == nil {
+				domain.CPU = &kubevirtv1.CPU{}
+			}
+			domain.CPU.Sockets = topology.Sockets
+			domain.CPU.Cores = topology.Cores
+			domain.CPU.Threads = topology.Threads
+		}
+		if memory := vmi.Status.Memory; memory != nil && memory.GuestCurrent != nil {
+			if domain.Memory == nil {
+				domain.Memory = &kubevirtv1.Memory{}
+			}
+			domain.Memory.Guest = memory.GuestCurrent
+		}
+	case vm.Spec.Template != nil && vm.Spec.Instancetype == nil:
+		// TODO: Resolve instancetype and preference references for stopped VMs.
+		domain = &vm.Spec.Template.Spec.Domain
+	}
+	computerSystem.SetHardwareSummary(domain)
+
+	return computerSystem, nil
+}
+
+func (m *VirtualMachineResourceManager) getComputerSystemPowerState(
+	vm *kubevirtv1.VirtualMachine,
+	vmi *kubevirtv1.VirtualMachineInstance,
+) (server.ResourcePowerState, error) {
+	switch vm.Status.PrintableStatus {
+	case kubevirtv1.VirtualMachineStatusRunning, kubevirtv1.VirtualMachineStatusMigrating:
+		return server.RESOURCEPOWERSTATE_ON, nil
+	case kubevirtv1.VirtualMachineStatusStopped:
+		if alwaysPowerOn(vm) || vmiRestartExpected(vm, vmi) {
+			return server.RESOURCEPOWERSTATE_ON, nil
+		}
+		return server.RESOURCEPOWERSTATE_OFF, nil
+	case kubevirtv1.VirtualMachineStatusCrashLoopBackOff:
+		// KubeVirt retries once the backoff expires.
+		if alwaysPowerOn(vm) {
+			return server.RESOURCEPOWERSTATE_ON, nil
+		}
+	case kubevirtv1.VirtualMachineStatusPaused:
+		return server.RESOURCEPOWERSTATE_PAUSED, nil
+	case kubevirtv1.VirtualMachineStatusStarting,
+		kubevirtv1.VirtualMachineStatusWaitingForVolumeBinding:
+		return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+	case kubevirtv1.VirtualMachineStatusProvisioning:
+		if vm.Spec.RunStrategy != nil && *vm.Spec.RunStrategy == kubevirtv1.RunStrategyOnce {
+			if vmi == nil {
+				return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+			}
+			if vmi.IsFinal() {
+				return server.RESOURCEPOWERSTATE_OFF, nil
+			}
+			return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+		}
+		if hasPendingStartRequest(vm.Status.StateChangeRequests) {
+			return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+		}
+		runStrategy, err := vm.RunStrategy()
+		if err != nil {
+			return server.RESOURCEPOWERSTATE_OFF, nil
+		}
+		switch runStrategy {
+		case kubevirtv1.RunStrategyAlways, kubevirtv1.RunStrategyRerunOnFailure:
+			return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+		case kubevirtv1.RunStrategyManual:
+			if vmi == nil || vmi.IsFinal() {
+				return server.RESOURCEPOWERSTATE_OFF, nil
+			}
+			return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+		default:
+			return server.RESOURCEPOWERSTATE_OFF, nil
+		}
+	case kubevirtv1.VirtualMachineStatusStopping, kubevirtv1.VirtualMachineStatusTerminating:
+		return server.RESOURCEPOWERSTATE_POWERING_OFF, nil
+	}
+
+	// Error and unknown VM statuses do not establish the actual power state.
+	// The VMI can; if it cannot either, omit PowerState rather than inventing
+	// a non-standard Redfish enum or guessing Off.
+	if vmi == nil {
+		return server.RESOURCEPOWERSTATE_OFF, nil
+	}
+
+	for _, condition := range vmi.Status.Conditions {
+		if condition.Type == kubevirtv1.VirtualMachineInstancePaused && condition.Status == corev1.ConditionTrue {
+			return server.RESOURCEPOWERSTATE_PAUSED, nil
+		}
+	}
+	switch vmi.Status.Phase {
+	case kubevirtv1.Running:
+		return server.RESOURCEPOWERSTATE_ON, nil
+	case kubevirtv1.Pending, kubevirtv1.Scheduling, kubevirtv1.Scheduled:
+		return server.RESOURCEPOWERSTATE_POWERING_ON, nil
+	case kubevirtv1.Succeeded, kubevirtv1.Failed:
+		return server.RESOURCEPOWERSTATE_OFF, nil
+	default:
+		return "", nil
+	}
+}
+
+// alwaysPowerOn reports whether the VM is set to always run and is not being
+// deleted. KubeVirt then restores the VM on its own after any guest shutdown or
+// failed start, so reporting Off in the gap between VMIs would make clients skip
+// the power-off that keeps it halted (issue #342).
+func alwaysPowerOn(vm *kubevirtv1.VirtualMachine) bool {
+	rs, err := vm.RunStrategy()
+	return err == nil && rs == kubevirtv1.RunStrategyAlways && vm.DeletionTimestamp == nil
+}
+
+// vmiRestartExpected reports whether KubeVirt is about to replace a failed VMI
+// under RunStrategyRerunOnFailure. The VM reads as Stopped in this window, but
+// it is only between two starts: reporting Off would tell clients there is
+// nothing left to power off, and KubeVirt would boot the VM again behind their
+// back (issue #342).
+func vmiRestartExpected(vm *kubevirtv1.VirtualMachine, vmi *kubevirtv1.VirtualMachineInstance) bool {
+	if vmi == nil || !vmi.IsFinal() || vmi.Status.Phase != kubevirtv1.Failed {
+		return false
+	}
+	rs, err := vm.RunStrategy()
+	return err == nil && rs == kubevirtv1.RunStrategyRerunOnFailure
 }
 
 func (m *VirtualMachineResourceManager) GetManager(ctx context.Context) (ManagerInterface, error) {
@@ -475,35 +615,70 @@ func isOrphanVirtualMedia(vm *kubevirtv1.VirtualMachine, dv *cdiv1.DataVolume) b
 	return true
 }
 
+// GetPowerStatus reports the IPMI §28.2 power bit: current system power,
+// not readiness or a transitional Redfish state. Paused remains powered on;
+// transitional and ambiguous VM states are resolved from the VMI.
 func (m *VirtualMachineResourceManager) GetPowerStatus(ctx context.Context) (bool, error) {
-	// TODO: Implement a control loop to keep the power state in sync, then we will be able to
-	// return the power state from the intermediate object, i.e. ComputerSystem.
-	//
-	// ps := m.computerSystem.GetPowerState()
-	// switch ps {
-	// case server.RESOURCEPOWERSTATE_ON, server.RESOURCEPOWERSTATE_POWERING_ON:
-	// 	return true, nil
-	// case server.RESOURCEPOWERSTATE_OFF, server.RESOURCEPOWERSTATE_POWERING_OFF:
-	// 	return false, nil
-	// default:
-	// 	return false, nil
-	// }
 	vm, err := m.virtClient.KubevirtV1().VirtualMachines(m.namespace).
 		Get(ctx, m.name, metav1.GetOptions{})
 	if err != nil {
 		return false, err
 	}
 
-	return isPoweredOn(vm), nil
-}
-
-// isPoweredOn reports whether the VM is ready, or not ready but restarted by KubeVirt on its own (RunStrategyAlways).
-func isPoweredOn(vm *kubevirtv1.VirtualMachine) bool {
-	if vm.Status.Ready {
-		return true
+	if alwaysPowerOn(vm) {
+		return true, nil
 	}
-	rs, err := vm.RunStrategy()
-	return err == nil && rs == kubevirtv1.RunStrategyAlways
+
+	switch vm.Status.PrintableStatus {
+	case kubevirtv1.VirtualMachineStatusRunning,
+		kubevirtv1.VirtualMachineStatusPaused,
+		kubevirtv1.VirtualMachineStatusMigrating:
+		return true, nil
+	case kubevirtv1.VirtualMachineStatusStopped:
+		// Always already returned above; only RerunOnFailure can still be
+		// between two starts. Other strategies stay off without a VMI read.
+		if rs, err := vm.RunStrategy(); err != nil || rs != kubevirtv1.RunStrategyRerunOnFailure {
+			return false, nil
+		}
+		vmi, err := m.virtClient.KubevirtV1().VirtualMachineInstances(m.namespace).
+			Get(ctx, m.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return vmiRestartExpected(vm, vmi), nil
+	}
+
+	vmi, err := m.virtClient.KubevirtV1().VirtualMachineInstances(m.namespace).
+		Get(ctx, m.name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	for _, condition := range vmi.Status.Conditions {
+		if condition.Type == kubevirtv1.VirtualMachineInstancePaused && condition.Status == corev1.ConditionTrue {
+			return true, nil
+		}
+	}
+	switch vmi.Status.Phase {
+	case kubevirtv1.Running:
+		return true, nil
+	case kubevirtv1.VmPhaseUnset,
+		kubevirtv1.Pending,
+		kubevirtv1.Scheduling,
+		kubevirtv1.Scheduled,
+		kubevirtv1.WaitingForSync,
+		kubevirtv1.Succeeded,
+		kubevirtv1.Failed:
+		return false, nil
+	default:
+		return false, fmt.Errorf("cannot determine VM power state from VMI phase %q", vmi.Status.Phase)
+	}
 }
 
 // vmDesiresRunning reports whether the run strategy (Always/RerunOnFailure/
@@ -639,38 +814,34 @@ func (m *VirtualMachineResourceManager) ForcePowerCycle(ctx context.Context) err
 	return m.powerCycle(ctx, true)
 }
 
-// powerCycle restarts whenever the VM is up or a non-final VMI is present;
-// only an absent/final VMI falls back to PowerOn (PowerOn with a live VMI
-// is a silent no-op under RunStrategyAlways). force sets GracePeriodSeconds=0.
+// powerCycle restarts whenever a non-final VMI exists; an absent or final VMI
+// falls back to PowerOn. force sets GracePeriodSeconds=0.
 //
 // The path taken is recorded onto the access-log line rather than logged
 // outright: the caller asked for a reset, so which KubeVirt verb served it only
 // matters alongside the outcome of that request.
 func (m *VirtualMachineResourceManager) powerCycle(ctx context.Context, force bool) error {
-	// Not GetPowerStatus: it also reports a VM that is between two VMIs as on.
-	vm, err := m.virtClient.KubevirtV1().VirtualMachines(m.namespace).
-		Get(ctx, m.name, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
 	opts := &kubevirtv1.RestartOptions{}
 	if force {
 		opts.GracePeriodSeconds = ptr.To[int64](0)
 	}
-	if vm.Status.Ready {
-		return m.restartOrVerify(ctx, opts)
-	}
-	vmi, vmiErr := m.virtClient.KubevirtV1().VirtualMachineInstances(m.namespace).
+
+	vmi, err := m.virtClient.KubevirtV1().VirtualMachineInstances(m.namespace).
 		Get(ctx, m.name, metav1.GetOptions{})
-	if vmiErr == nil && !vmi.IsFinal() {
-		accesslog.Record(ctx, logrus.Fields{
-			"power_cycle": "restart",
-			"vm_ready":    false,
-			"vmi_phase":   vmi.Status.Phase,
-		})
+	if err == nil && !vmi.IsFinal() {
+		if vmi.Status.Phase != kubevirtv1.Running {
+			accesslog.Record(ctx, logrus.Fields{
+				"power_cycle": "restart",
+				"vmi_phase":   vmi.Status.Phase,
+			})
+		}
 		return m.restartOrVerify(ctx, opts)
 	}
-	accesslog.Record(ctx, logrus.Fields{"power_cycle": "power_on", "vm_ready": false})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	accesslog.Record(ctx, logrus.Fields{"power_cycle": "power_on"})
 	return m.PowerOn(ctx)
 }
 
@@ -701,7 +872,7 @@ func (m *VirtualMachineResourceManager) restartOrVerify(ctx context.Context, opt
 	if vmiErr == nil && !vmi.IsFinal() {
 		return &ErrRetryable{Err: err}
 	}
-	// VMI gone between the readiness check and Restart: complete the cycle via PowerOn.
+	// VMI gone between the initial VMI check and Restart: complete the cycle via PowerOn.
 	accesslog.Record(ctx, logrus.Fields{"power_cycle": "power_on"})
 	return m.PowerOn(ctx)
 }
@@ -886,8 +1057,11 @@ func (m *VirtualMachineResourceManager) SetBootDevice(ctx context.Context, bootD
 
 	// KubeVirt accepts template changes on running VMs and marks them
 	// RestartRequired when needed.
+	firmwareOverridden := false
 	if opts.EFIBoot != nil {
-		patchOps = append(patchOps, BuildFirmwarePatch(vm, *opts.EFIBoot)...)
+		firmwarePatch := BuildFirmwarePatch(vm, *opts.EFIBoot)
+		firmwareOverridden = len(firmwarePatch) > 0
+		patchOps = append(patchOps, firmwarePatch...)
 	}
 	patchOps = guardVMUID(vm, patchOps)
 
@@ -904,7 +1078,7 @@ func (m *VirtualMachineResourceManager) SetBootDevice(ctx context.Context, bootD
 		return fmt.Errorf("failed to read existing boot override: %w", err)
 	}
 
-	stateChanged, err := m.handleBootOrderBackup(ctx, vm, disks, ifaces, opts, currentVMIUID, previousOverride)
+	stateChanged, err := m.handleBootOrderBackup(ctx, vm, disks, ifaces, opts, currentVMIUID, previousOverride, firmwareOverridden)
 	if err != nil {
 		return err
 	}
@@ -936,6 +1110,7 @@ func (m *VirtualMachineResourceManager) handleBootOrderBackup(
 	opts *BootOptions,
 	currentVMIUID string,
 	existing *bmcv1.BootOverrideStatus,
+	firmwareOverridden bool,
 ) (bool, error) {
 	switch opts.Mode {
 	case BootModeOneshot:
@@ -944,13 +1119,14 @@ func (m *VirtualMachineResourceManager) handleBootOrderBackup(
 		// state to restore. A persistent marker carries no boot order
 		// data, so overwrite it with a fresh backup.
 		if existing != nil && existing.Mode != bmcv1.BootOverrideModePersistent {
-			return false, nil
+			return m.markFirmwareOverriddenLocked(ctx, existing, firmwareOverridden)
 		}
 
 		override := &bmcv1.BootOverrideStatus{
-			Mode:       bmcv1.BootOverrideModeOneshot,
-			VMUID:      string(vm.UID),
-			BootOrders: make(map[string]uint),
+			Mode:               bmcv1.BootOverrideModeOneshot,
+			VMUID:              string(vm.UID),
+			BootOrders:         make(map[string]uint),
+			FirmwareOverridden: firmwareOverridden,
 		}
 
 		// A VMI UID change after this backup means the oneshot was consumed.
@@ -961,6 +1137,7 @@ func (m *VirtualMachineResourceManager) handleBootOrderBackup(
 		// already be in the backup by then. Unset firmware is KubeVirt's
 		// default (Legacy).
 		override.OriginalFirmware = currentFirmwareType(vm)
+		override.OriginalBootloader = captureBootloader(vm)
 
 		// Zero value = device existed without a bootOrder, distinguishing
 		// it from devices added after this backup was saved.
@@ -985,6 +1162,23 @@ func (m *VirtualMachineResourceManager) handleBootOrderBackup(
 		return true, nil
 	}
 	return false, nil
+}
+
+func (m *VirtualMachineResourceManager) markFirmwareOverriddenLocked(
+	ctx context.Context,
+	override *bmcv1.BootOverrideStatus,
+	firmwareOverridden bool,
+) (bool, error) {
+	if !firmwareOverridden || override == nil ||
+		override.Mode != bmcv1.BootOverrideModeOneshot || override.FirmwareOverridden {
+		return false, nil
+	}
+	updated := override.DeepCopy()
+	updated.FirmwareOverridden = true
+	if err := m.saveBootOverrideLocked(ctx, updated); err != nil {
+		return false, fmt.Errorf("failed to save boot override: %w", err)
+	}
+	return true, nil
 }
 
 // updateComputerSystemBootState updates the Redfish ComputerSystem model
@@ -1021,6 +1215,13 @@ func (m *VirtualMachineResourceManager) SetFirmwareMode(ctx context.Context, mod
 		return fmt.Errorf("unsupported firmware mode: %s", mode)
 	}
 
+	m.bootOverrides.mu.Lock()
+	defer m.bootOverrides.mu.Unlock()
+
+	if _, err := m.reconcileBootOverrideLocked(ctx); err != nil {
+		return fmt.Errorf("failed to reconcile previous boot override: %w", err)
+	}
+
 	vm, err := m.virtClient.KubevirtV1().VirtualMachines(m.namespace).
 		Get(ctx, m.name, metav1.GetOptions{})
 	if err != nil {
@@ -1031,14 +1232,29 @@ func (m *VirtualMachineResourceManager) SetFirmwareMode(ctx context.Context, mod
 	}
 
 	patchOps := BuildFirmwarePatch(vm, efi)
+	patchOps = guardVMUID(vm, patchOps)
 	if len(patchOps) > 0 {
 		patchData, err := json.Marshal(patchOps)
 		if err != nil {
 			return fmt.Errorf("failed to marshal JSON patch: %w", err)
 		}
 
+		previousOverride, err := m.GetBootOverride(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to read existing boot override: %w", err)
+		}
+		stateChanged, err := m.markFirmwareOverriddenLocked(ctx, previousOverride, true)
+		if err != nil {
+			return err
+		}
+
 		if _, err := m.virtClient.KubevirtV1().VirtualMachines(m.namespace).
 			Patch(ctx, m.name, types.JSONPatchType, patchData, metav1.PatchOptions{}); err != nil {
+			if stateChanged {
+				if rollbackErr := m.restoreBootOverrideStateLocked(ctx, previousOverride); rollbackErr != nil {
+					return fmt.Errorf("failed to patch VM firmware mode: %w; failed to restore boot override state: %v", err, rollbackErr)
+				}
+			}
 			return fmt.Errorf("failed to patch VM firmware mode: %w", err)
 		}
 	}
@@ -1288,6 +1504,71 @@ func currentFirmwareIsBios(vm *kubevirtv1.VirtualMachine) bool {
 	return vm.Spec.Template.Spec.Domain.Firmware.Bootloader.EFI == nil
 }
 
+func captureBootloader(vm *kubevirtv1.VirtualMachine) *bmcv1.BootloaderBackup {
+	backup := &bmcv1.BootloaderBackup{}
+	if vm.Spec.Template == nil || vm.Spec.Template.Spec.Domain.Firmware == nil ||
+		vm.Spec.Template.Spec.Domain.Firmware.Bootloader == nil {
+		return backup
+	}
+
+	bootloader := vm.Spec.Template.Spec.Domain.Firmware.Bootloader
+	if bootloader.BIOS != nil {
+		backup.BIOS = &bmcv1.BIOSBootloaderBackup{UseSerial: bootloader.BIOS.UseSerial}
+	}
+	if bootloader.EFI != nil {
+		backup.EFI = &bmcv1.EFIBootloaderBackup{
+			SecureBoot: bootloader.EFI.SecureBoot,
+			Persistent: bootloader.EFI.Persistent,
+		}
+	}
+	return backup
+}
+
+func buildBootloaderRestorePatch(vm *kubevirtv1.VirtualMachine, backup *bmcv1.BootloaderBackup) []map[string]any {
+	if reflect.DeepEqual(captureBootloader(vm), backup) {
+		return nil
+	}
+
+	fwPath := "/spec/template/spec/domain/firmware"
+	blPath := fwPath + "/bootloader"
+	value := make(map[string]any)
+	if backup.BIOS != nil {
+		bios := make(map[string]any)
+		if backup.BIOS.UseSerial != nil {
+			bios["useSerial"] = *backup.BIOS.UseSerial
+		}
+		value["bios"] = bios
+	}
+	if backup.EFI != nil {
+		efi := make(map[string]any)
+		if backup.EFI.SecureBoot != nil {
+			efi["secureBoot"] = *backup.EFI.SecureBoot
+		}
+		if backup.EFI.Persistent != nil {
+			efi["persistent"] = *backup.EFI.Persistent
+		}
+		value["efi"] = efi
+	}
+
+	firmware := vm.Spec.Template.Spec.Domain.Firmware
+	if len(value) == 0 {
+		return []map[string]any{{"op": "remove", "path": blPath}}
+	}
+	if firmware == nil {
+		return []map[string]any{{
+			"op":   "add",
+			"path": fwPath,
+			"value": map[string]any{
+				"bootloader": value,
+			},
+		}}
+	}
+	if firmware.Bootloader == nil {
+		return []map[string]any{{"op": "add", "path": blPath, "value": value}}
+	}
+	return []map[string]any{{"op": "replace", "path": blPath, "value": value}}
+}
+
 // buildFirmwarePatch creates JSON Patch operations to switch the VM firmware
 // bootloader between BIOS and EFI.
 func BuildFirmwarePatch(vm *kubevirtv1.VirtualMachine, efi bool) []map[string]any {
@@ -1444,10 +1725,11 @@ func BuildBootOrderRestorePatch(vm *kubevirtv1.VirtualMachine, backup *bmcv1.Boo
 		)...)
 	}
 
-	// Skip when firmware already matches the backup — otherwise the patch
-	// would materialize an explicit firmware.bios section on VMs that had
-	// firmware unset (KubeVirt's default).
-	if backup.OriginalFirmware != "" && currentFirmwareType(vm) != backup.OriginalFirmware {
+	if backup.FirmwareOverridden && backup.OriginalBootloader != nil {
+		patchOps = append(patchOps, buildBootloaderRestorePatch(vm, backup.OriginalBootloader)...)
+	} else if backup.OriginalBootloader == nil && backup.OriginalFirmware != "" && currentFirmwareType(vm) != backup.OriginalFirmware {
+		// Records without a full snapshot or a firmware override retain the
+		// original type-only restore.
 		patchOps = append(patchOps, BuildFirmwarePatch(vm, backup.OriginalFirmware == bmcv1.FirmwareTypeUEFI)...)
 	}
 
